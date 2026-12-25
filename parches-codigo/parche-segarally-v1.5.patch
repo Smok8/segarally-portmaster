@@ -1,0 +1,962 @@
+diff --git a/platform/arm64/controls.c b/platform/arm64/controls.c
+index 3fb4883..1a311c0 100644
+--- a/platform/arm64/controls.c
++++ b/platform/arm64/controls.c
+@@ -1,5 +1,6 @@
+ #include "controls.h"
+ #include "model2_rom.h"
++extern void model2_snd_host_set_volume(int pct);
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -12,13 +13,57 @@ static arm64_steering_config_t g_cfg = {
+     .ramp_rate = 3.8f,
+     .return_rate = 8.5f,
+     .max_deflection = 1.0f,
+-    .analog_deadzone = 0.15f,
++    .analog_deadzone = 0.12f,
+     .menu_step_mode = 1
+ };
+ 
+ static float g_steer_pos = 0.0f; /* -1.0 (full left) to +1.0 (full right), 0 = center */
+ static unsigned g_shifter = 0;   /* 0=N, 1..4 */
+ 
++/* ---- Port config menu (Select+Y), persisted conf/port.cfg ---- */
++static arm64_port_config_t g_pcfg = {2,0,1,0,0,100};
++static int g_menu_open = 0, g_menu_index = 0, g_cfg_loaded = 0;
++static Uint32 g_test_pulse_until = 0;
++const arm64_port_config_t *arm64_controls_config(void){ if(!g_cfg_loaded) arm64_controls_config_load(); return &g_pcfg; }
++int arm64_controls_menu_open(void){ return g_menu_open; }
++int arm64_controls_menu_index(void){ return g_menu_index; }
++static const char *cfg_path(void){ const char *d=getenv("SEGARALLY_CONF_DIR"); static char buf[512];
++  if(d&&*d){ snprintf(buf,sizeof buf,"%s/port.cfg",d); return buf; } return "conf/port.cfg"; }
++void arm64_controls_config_load(void){
++  if(g_cfg_loaded) return; g_cfg_loaded=1;
++  const char *sc=getenv("SEGARALLY_SCALE"); if(sc&&sc[0]>='1'&&sc[0]<='3') g_pcfg.scale=sc[0]-'0';
++  FILE *f=fopen(cfg_path(),"r"); char line[128];
++  if(f){ while(fgets(line,sizeof line,f)){ char k[32]; int v;
++    if(sscanf(line,"%31[^=]=%d",k,&v)==2){
++      if(!strcmp(k,"scale")&&v>=1&&v<=3)g_pcfg.scale=v;
++      else if(!strcmp(k,"crt"))g_pcfg.crt=!!v;
++      else if(!strcmp(k,"filter"))g_pcfg.filter=!!v;
++      else if(!strcmp(k,"aspect"))g_pcfg.aspect=!!v;
++      else if(!strcmp(k,"show_fps"))g_pcfg.show_fps=!!v;
++      else if(!strcmp(k,"volume")&&v>=0&&v<=100)g_pcfg.volume=v;
++    }} fclose(f); }
++  model2_snd_host_set_volume(g_pcfg.volume);
++  printf("arm64_controls: config scale=x%d crt=%d filter=%d aspect=%d fps=%d vol=%d\n",
++    g_pcfg.scale,g_pcfg.crt,g_pcfg.filter,g_pcfg.aspect,g_pcfg.show_fps,g_pcfg.volume);
++}
++static void cfg_save(void){ FILE *f=fopen(cfg_path(),"w"); if(!f)return;
++  fprintf(f,"scale=%d\ncrt=%d\nfilter=%d\naspect=%d\nshow_fps=%d\nvolume=%d\n",
++    g_pcfg.scale,g_pcfg.crt,g_pcfg.filter,g_pcfg.aspect,g_pcfg.show_fps,g_pcfg.volume); fclose(f); }
++static void cfg_change(int dir){
++  switch(g_menu_index){
++    case 0: g_pcfg.scale+=dir; if(g_pcfg.scale<1)g_pcfg.scale=3; if(g_pcfg.scale>3)g_pcfg.scale=1; break;
++    case 1: g_pcfg.crt=!g_pcfg.crt; break;
++    case 2: g_pcfg.filter=!g_pcfg.filter; break;
++    case 3: g_pcfg.show_fps=!g_pcfg.show_fps; break;
++    case 4: /* TEST ARCADE: close config, pulse TEST line */
++      g_menu_open=0; g_test_pulse_until=SDL_GetTicks()+250;
++      printf("arm64_controls: test arcade requested from config menu\n"); break;
++  }
++  cfg_save();
++  printf("arm64_controls: config scale=x%d crt=%d filter=%d aspect=%d fps=%d vol=%d\n",
++    g_pcfg.scale,g_pcfg.crt,g_pcfg.filter,g_pcfg.aspect,g_pcfg.show_fps,g_pcfg.volume);
++}
++
+ int arm64_controls_init(const char *gamecontrollerdb_path)
+ {
+     if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
+@@ -52,6 +97,7 @@ int arm64_controls_init(const char *gamecontrollerdb_path)
+ 
+     g_steer_pos = 0.0f;
+     g_shifter = 0;
++    arm64_controls_config_load();
+     return 0;
+ }
+ 
+@@ -106,7 +152,7 @@ int arm64_controls_poll(float delta_time, int in_race, int in_menu)
+     int btn_a = 0, btn_b = 0, btn_x = 0, btn_y = 0;
+     int btn_l1 = 0, btn_r1 = 0, btn_l2 = 0, btn_r2 = 0;
+     int btn_start = 0, btn_select = 0, btn_guide = 0;
+-    float analog_x = 0.0f;
++    float analog_x = 0.0f, analog_y = 0.0f;
+ 
+     if (g_controller) {
+         left = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+@@ -114,10 +160,17 @@ int arm64_controls_poll(float delta_time, int in_race, int in_menu)
+         up = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_DPAD_UP);
+         down = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+ 
++        /* RG face labels are Nintendo (A right, B bottom, X top, Y left)
++         * but SDL mapping is Xbox positions: swap A<->B and X<->Y so the
++         * X/Y labels match docs. Without this, physical Y
++         * was SDL X and Select+Y opened the arcade TEST menu instead of
++         * the config menu (Smok v1.2 log: no config-menu line). */
++        /* Smok preference (v1.2 feel, documented): physical B (bottom,
++         * SDL A) accelerates, physical A (right, SDL B) brakes. */
+         btn_a = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_A);
+         btn_b = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_B);
+-        btn_x = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_X);
+-        btn_y = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_Y);
++        btn_x = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_Y);
++        btn_y = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_X);
+ 
+         btn_l1 = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+         btn_r1 = SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+@@ -131,9 +184,17 @@ int arm64_controls_poll(float delta_time, int in_race, int in_menu)
+         if (axis_rt > 8000) btn_r2 = 1;
+ 
+         Sint16 lx = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTX);
+-        if (abs(lx) > (int)(g_cfg.analog_deadzone * 32767.0f)) {
+-            analog_x = (float)lx / 32767.0f;
++        {
++            float raw = (float)lx / 32767.0f;
++            float mag = fabsf(raw);
++            if (mag > g_cfg.analog_deadzone) {
++                /* Rescale past deadzone + gentle curve for fine centre control */
++                float t = (mag - g_cfg.analog_deadzone) / (1.0f - g_cfg.analog_deadzone);
++                if (t > 1.0f) t = 1.0f;
++                analog_x = (raw < 0.0f ? -1.0f : 1.0f) * (0.7f * t + 0.3f * t * t * t);
++            }
+         }
++        analog_y = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+     }
+ 
+     /* Fallback / keyboard input merging */
+@@ -156,21 +217,79 @@ int arm64_controls_poll(float delta_time, int in_race, int in_menu)
+         return 1; /* Signal quit */
+     }
+ 
++    /* Config menu: Select+Y toggles; while open it eats all input and
++     * the viewer pauses the game (see sys24_viewer_flip). */
++    {
++        static int prev_combo=0, prev_u=0,prev_d=0,prev_l=0,prev_r=0,prev_a=0,prev_b=0;
++        int combo = btn_select && btn_y;
++        if (combo && !prev_combo) { g_menu_open = !g_menu_open; printf("arm64_controls: config menu %s\n", g_menu_open?"open":"closed"); }
++        prev_combo = combo;
++        if (g_menu_open) {
++            /* Simple menu, 4 options: dpad/stick up-down chooses,
++             * left-right or A changes, B or Start closes. */
++            int mu = up || analog_y < -0.6f, md = down || analog_y > 0.6f;
++            int ml = left || analog_x < -0.6f, mr = right || analog_x > 0.6f;
++            if (mu && !prev_u) { g_menu_index = (g_menu_index + 4) % 5; printf("arm64_controls: config menu index=%d\n", g_menu_index); }
++            if (md && !prev_d) { g_menu_index = (g_menu_index + 1) % 5; printf("arm64_controls: config menu index=%d\n", g_menu_index); }
++            if (ml && !prev_l) cfg_change(-1);
++            if (mr && !prev_r) cfg_change(1);
++            if (btn_b && !prev_b && !combo) cfg_change(1); /* physical A */
++            if (((btn_a && !prev_a) || btn_start) && !combo && g_menu_open) { /* physical B */
++                g_menu_open = 0;
++                printf("arm64_controls: config menu closed\n");
++            }
++            prev_u=mu; prev_d=md; prev_l=ml; prev_r=mr; prev_a=btn_a; prev_b=btn_b;
++            model2_io_in0_set_mask(MODEL2_IO_IN0_COIN1, 0);
++            model2_io_in0_set_mask(MODEL2_IO_IN0_START1, 0);
++            return 0;
++        }
++        prev_u=up; prev_d=down; prev_l=left; prev_r=right; prev_a=btn_a; prev_b=btn_b;
++    }
++
+     /* Test menu combo: Select + X, or Guide/Menu button.
+      * The TEST line on IN0 is active-low and must track the button every
+      * frame — latching it (set 1, never clear) leaves the cab stuck in
+      * service mode, which rejects COIN/START. */
+     {
+-        int test_held = (btn_select && btn_x) || btn_guide;
+-        static int test_prev = 0;
+-        if (test_held && !test_prev)
++        int test_combo = (btn_select && btn_x) || btn_guide;
++        int test_held = test_combo || (g_test_pulse_until && !SDL_TICKS_PASSED(SDL_GetTicks(), g_test_pulse_until))
++                        || (in_menu && (up || analog_y < -0.6f || btn_b)); /* confirm in test */
++        static int test_prev = 0, combo_prev = 0;
++        if (test_combo && !combo_prev)
++            printf("arm64_controls: test arcade combo Select+X\n");
++        combo_prev = test_combo;
++        if (test_held && !test_prev && !in_menu)
+             model2_io_request_test_menu();
+         model2_io_in0_set_mask(MODEL2_IO_IN0_TEST, test_held);
++        /* Cabinet SERVICE button moves selection inside test menu. */
++        model2_io_in0_set_mask(MODEL2_IO_IN0_SERVICE1,
++            in_menu && (down || left || right || analog_y > 0.6f || fabsf(analog_x) > 0.6f));
+         test_prev = test_held;
+     }
+ 
+-    /* Arcade digital Centring-Spring steering model */
+-    if (fabsf(analog_x) > 0.05f) {
++    /* Menu selection latch: outside race, D-pad left/right sets the wheel
++     * full lock and it STAYS there (arcade mode/car/course select reads
++     * wheel position when Start is pressed; the centring spring flipped
++     * Practice back to Championship before Start could be pressed). */
++    {
++        static int prev_in_race = 0;
++        if (in_race && !prev_in_race) g_steer_pos = 0.0f;
++        prev_in_race = in_race;
++    }
++    if (!in_race && !in_menu) {
++        /* Discrete wheel steps: arcade car/mode select reads wheel
++         * position, and full-lock-only latch (v1.1-v1.3) made the
++         * centre car unselectable. Each tap/flick steps -1,-.5,0,.5,1
++         * and stays there until Start. */
++        static int prev_ml=0, prev_mr=0;
++        int ml = left || analog_x < -0.6f;
++        int mr = right || analog_x > 0.6f;
++        if (ml && !prev_ml) { g_steer_pos -= 0.5f; if (g_steer_pos < -1.0f) g_steer_pos = -1.0f;
++            printf("arm64_controls: menu wheel step %.1f\n", g_steer_pos); }
++        if (mr && !prev_mr) { g_steer_pos += 0.5f; if (g_steer_pos > 1.0f) g_steer_pos = 1.0f;
++            printf("arm64_controls: menu wheel step %.1f\n", g_steer_pos); }
++        prev_ml=ml; prev_mr=mr;
++    } else if (fabsf(analog_x) > 0.05f) {
+         /* Analog stick overrides D-pad */
+         g_steer_pos = analog_x;
+     } else {
+@@ -200,11 +319,30 @@ int arm64_controls_poll(float delta_time, int in_race, int in_menu)
+     if (steer_val > 255.0f) steer_val = 255.0f;
+     model2_io_analog_set(MODEL2_IO_AN_STEER, (uint8_t)steer_val);
+ 
+-    /* Throttle & Brake */
+-    int throttle_held = (btn_a || btn_r2 || btn_r1 || up);
+-    int brake_held = (btn_b || btn_l2 || btn_l1 || down);
+-    model2_io_analog_set(MODEL2_IO_AN_ACCEL, throttle_held ? 0xE0u : 0x00u);
+-    model2_io_analog_set(MODEL2_IO_AN_BRAKE, brake_held ? 0xE0u : 0x00u);
++    /* Throttle & Brake. L1/R1 are gears only (upstream also made them
++     * brake/throttle, so every shift braked/accelerated). Up/Down are
++     * menu only. Arcade has no handbrake input: Y = full brake, throttle cut. */
++    /* Outside race, dpad up/down are the pedals: car/transmission select
++     * reads accel/brake (keyboard viewer maps Up/Down the same way).
++     * v1.2 left up/down dead, so the car could not be changed. */
++    /* Outside race, up/down (dpad or stick) are short pedal pulses so
++     * car/transmission selection steps once per tap instead of cycling. */
++    static Uint32 accel_pulse=0, brake_pulse=0; static int prev_mu=0, prev_md=0;
++    int menu_up = up || analog_y < -0.6f, menu_down = down || analog_y > 0.6f;
++    if (!in_race && !in_menu) {
++        if (menu_up && !prev_mu) accel_pulse = SDL_GetTicks()+140;
++        if (menu_down && !prev_md) brake_pulse = SDL_GetTicks()+140;
++    }
++    prev_mu=menu_up; prev_md=menu_down;
++    int throttle_held = (btn_a || btn_r2 || (accel_pulse && !SDL_TICKS_PASSED(SDL_GetTicks(), accel_pulse)));
++    int brake_held = (btn_b || btn_l2 || (brake_pulse && !SDL_TICKS_PASSED(SDL_GetTicks(), brake_pulse)));
++    if (btn_y) {
++        model2_io_analog_set(MODEL2_IO_AN_ACCEL, 0x00u);
++        model2_io_analog_set(MODEL2_IO_AN_BRAKE, 0xFFu);
++    } else {
++        model2_io_analog_set(MODEL2_IO_AN_ACCEL, throttle_held ? 0xE0u : 0x00u);
++        model2_io_analog_set(MODEL2_IO_AN_BRAKE, brake_held ? 0xE0u : 0x00u);
++    }
+ 
+     /* Shifter (Manual transmission sequential shifts via L1/R1 or Up/Down) */
+     static int last_shift_up = 0, last_shift_down = 0;
+@@ -230,12 +368,12 @@ int arm64_controls_poll(float delta_time, int in_race, int in_menu)
+         static int prev_select = 0;
+         static Uint32 coin_pulse_until = 0;
+         Uint32 now = SDL_GetTicks();
+-        int select_only = btn_select && !btn_x && !btn_start;
++        int select_only = btn_select && !btn_x && !btn_start && !btn_y;
+ 
+         if (select_only && !prev_select) {
+             coin_pulse_until = now + 60u;
+         }
+-        if (btn_x || btn_start) {
++        if (btn_x || btn_start || btn_y) {
+             coin_pulse_until = 0;
+         }
+         prev_select = select_only;
+diff --git a/platform/arm64/controls.h b/platform/arm64/controls.h
+index b85d8d8..336bb6a 100644
+--- a/platform/arm64/controls.h
++++ b/platform/arm64/controls.h
+@@ -34,6 +34,20 @@ void arm64_controls_shutdown(void);
+ /* Poll gamepads, update centring-spring physics, and feed Model 2 I/O */
+ int arm64_controls_poll(float delta_time, int in_race, int in_menu);
+ 
++/* Port config menu (Select+Y): persisted in conf/port.cfg */
++typedef struct arm64_port_config {
++    int scale;    /* 1..3 internal resolution */
++    int crt;      /* scanlines */
++    int filter;   /* 1=linear smooth, 0=nearest sharp */
++    int aspect;   /* 0=4:3, 1=fullscreen */
++    int show_fps;
++    int volume;   /* 0..100 */
++} arm64_port_config_t;
++const arm64_port_config_t *arm64_controls_config(void);
++int arm64_controls_menu_open(void);
++int arm64_controls_menu_index(void);
++void arm64_controls_config_load(void);
++
+ /* Reset steering state to center (0x80) */
+ void arm64_controls_reset_steering(void);
+ 
+diff --git a/platform/arm64/gpu_gles.c b/platform/arm64/gpu_gles.c
+index 5f83b08..d62be61 100644
+--- a/platform/arm64/gpu_gles.c
++++ b/platform/arm64/gpu_gles.c
+@@ -1,6 +1,7 @@
+ #include "gpu_gles.h"
+ #include "gl_funcs.h"
+ #include "model2_geo_tex.h"
++#include "controls.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -20,7 +21,7 @@
+ 
+ #define SYS24_W 496
+ #define SYS24_H 384
+-#define LUT_CACHE_CAP 2048
++#define LUT_CACHE_CAP 8192
+ #define TILE_SLOTS 4
+ #define DRAW_SCRATCH_INIT_TRIS 8192
+ 
+@@ -62,6 +63,12 @@ static uint64_t mono_ms(void)
+ static arm64_aspect_t g_aspect = ASPECT_4_3_CENTERED;
+ static int g_win_w = 720;
+ static int g_win_h = 480;
++/* Internal supersampling scale (Mini/Smok v1): 1 = 496x384 arcade,
++ * 2 = 992x768 rendered into an FBO and downscaled linearly to the panel.
++ * SEGARALLY_SCALE=1|2 (default 2). */
++static int g_scale = 2;
++static int g_worst_frame_ms = 0;
++static uint64_t g_prev_end_t = 0;
+ 
+ /* Shaders and programs */
+ static GLuint g_geo_prog = 0;
+@@ -84,6 +91,10 @@ static GLint g_a_mat[2] = {-1, -1};
+ 
+ /* Uniform and attribute locations for Solid Program */
+ static GLint g_u_solid_mvp = -1;
++static GLint g_u_solid_checker = -1;
++static GLint g_u_cutout_checker = -1;
++static GLint g_u_tile_crt = -1;
++static double g_last_fps = 0;
+ static GLint g_a_solid_pos = -1;
+ static GLint g_a_solid_col = -1;
+ 
+@@ -126,7 +137,7 @@ static unsigned g_scratch_tris = 0;
+ static unsigned g_vert_cap = 0;
+ 
+ /* Palette LUT Atlas Cache (16x2048 RGBA) with O(1) hash + batched CPU staging */
+-#define LUT_HASH_CAP 4096
++#define LUT_HASH_CAP 16384
+ typedef struct {
+     uint64_t key;
+     int16_t row;
+@@ -260,7 +271,8 @@ static void upload_sheets(void)
+     uint32_t gen = model2_tex_sheets_dirty_gen();
+     if (g_sheets_gen == gen) return;
+ 
+-    uint8_t *r8 = (uint8_t *)malloc(2048u * 1024u);
++    static uint8_t *r8 = NULL; /* reuse: no 2 MiB malloc/free per re-upload */
++    if (!r8) r8 = (uint8_t *)malloc(2048u * 1024u);
+     if (!r8) return;
+ 
+     arm64_gl.ActiveTexture(GL_TEXTURE0);
+@@ -277,7 +289,6 @@ static void upload_sheets(void)
+         arm64_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 2048, 1024, 0,
+                             GL_LUMINANCE, GL_UNSIGNED_BYTE, r8);
+     }
+-    free(r8);
+     g_sheets_gen = gen;
+     g_sheet_reups++;
+ }
+@@ -319,8 +330,8 @@ static void fbo_ensure(int w, int h)
+     }
+ 
+     arm64_gl.BindTexture(GL_TEXTURE_2D, g_fbo_color_tex);
+-    arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-    arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+     arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     arm64_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+@@ -352,7 +363,7 @@ static void fbo_ensure(int w, int h)
+     arm64_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+     g_fbo_w = w;
+     g_fbo_h = h;
+-    printf("gpu_gles: FBO depth buffer active (%dx%d, %s)\n", w, h,
++    printf("gpu_gles: internal FBO %dx%d scale=x%d depth=%s\n", w, h, g_scale,
+            g_fbo_has_stencil ? "DEPTH24_STENCIL8" : "DEPTH16");
+ }
+ 
+@@ -366,6 +377,12 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+ 
+     g_win_w = win_w;
+     g_win_h = win_h;
++    {
++        g_scale = arm64_controls_config()->scale;
++        printf("gpu_gles: internal scale x%d (%dx%d -> panel), Select+Y config menu\n",
++               g_scale, SYS24_W * g_scale, SYS24_H * g_scale);
++        fflush(stdout);
++    }
+ 
+     /* Model 2A 3D Geometry GLSL ES 1.00 Shader with per-vertex material attributes */
+     static const char *geo_vs =
+@@ -425,6 +442,7 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+         "uniform sampler2D uSheet0;\n"
+         "uniform sampler2D uSheet1;\n"
+         "uniform sampler2D uLut;\n"
++        "uniform float u_checker;\n"
+         "float wrap_coord(float pix, float size, float mirror) {\n"
+         "    float s = max(size, 1.0);\n"
+         "    float cell = floor(pix / s);\n"
+@@ -441,7 +459,7 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+         "    float chk = (v_mat.x > 1.5) ? 1.0 : 0.0;\n"
+         "    float shn = v_mat.x - 2.0 * chk;\n"
+         "    if (chk > 0.5) {\n"
+-        "        vec2 fc = floor(gl_FragCoord.xy);\n"
++        "        vec2 fc = floor(gl_FragCoord.xy / max(u_checker, 1.0));\n"
+         "        if (mod(fc.x + fc.y, 2.0) < 0.5) discard;\n"
+         "    }\n"
+         "    float texel = (shn < 0.5) ? texture2D(uSheet0, st).r : texture2D(uSheet1, st).r;\n"
+@@ -485,9 +503,10 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+     static const char *solid_fs =
+         "precision mediump float;\n"
+         "varying vec4 v_col;\n"
++        "uniform float u_checker;\n"
+         "void main() {\n"
+         "    if (v_col.a > 0.5) {\n"
+-        "        vec2 fc = floor(gl_FragCoord.xy);\n"
++        "        vec2 fc = floor(gl_FragCoord.xy / max(u_checker, 1.0));\n"
+         "        if (mod(fc.x + fc.y, 2.0) < 0.5) discard;\n"
+         "    }\n"
+         "    gl_FragColor = vec4(v_col.rgb, 1.0);\n"
+@@ -497,6 +516,8 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+     if (!g_solid_prog) return -1;
+ 
+     g_u_solid_mvp = arm64_gl.GetUniformLocation(g_solid_prog, "u_mvp");
++    g_u_solid_checker = arm64_gl.GetUniformLocation(g_solid_prog, "u_checker");
++    g_u_cutout_checker = arm64_gl.GetUniformLocation(g_geo_cutout_prog, "u_checker");
+     g_a_solid_pos = arm64_gl.GetAttribLocation(g_solid_prog, "a_pos");
+     g_a_solid_col = arm64_gl.GetAttribLocation(g_solid_prog, "a_col");
+ 
+@@ -514,14 +535,22 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+         "precision mediump float;\n"
+         "varying vec2 v_tile_uv;\n"
+         "uniform sampler2D uTileTex;\n"
++        "uniform float u_crt;\n"
+         "void main() {\n"
+-        "    gl_FragColor = texture2D(uTileTex, v_tile_uv);\n"
++        "    vec4 c = texture2D(uTileTex, v_tile_uv);\n"
++        "    if (u_crt > 0.5) {\n"
++        "        float sl = 0.72 + 0.28 * step(1.0, mod(gl_FragCoord.y, 3.0));\n"
++        "        float gr = 0.92 + 0.08 * step(1.0, mod(gl_FragCoord.x, 3.0));\n"
++        "        c.rgb *= sl * gr;\n"
++        "    }\n"
++        "    gl_FragColor = c;\n"
+         "}\n";
+ 
+     g_tile_prog = create_program(tile_vs, tile_fs);
+     if (!g_tile_prog) return -1;
+ 
+     g_u_tile_tex = arm64_gl.GetUniformLocation(g_tile_prog, "uTileTex");
++    g_u_tile_crt = arm64_gl.GetUniformLocation(g_tile_prog, "u_crt");
+     g_a_tile_pos = arm64_gl.GetAttribLocation(g_tile_prog, "a_tile_pos");
+     g_a_tile_uv = arm64_gl.GetAttribLocation(g_tile_prog, "a_tile_uv");
+ 
+@@ -584,10 +613,11 @@ int arm64_gpu_gles_init(int win_w, int win_h)
+         g_default_has_stencil = (sbits > 0) ? 1 : 0;
+         printf("gpu_gles: GL=%s RENDERER=%s DEPTH=%d STENCIL=%d (%dx%d)\n",
+                ver ? ver : "?", ren ? ren : "?", (int)dbits, (int)sbits, win_w, win_h);
+-        if (dbits == 0) {
+-            printf("gpu_gles: default FB has 0 depth bits — enabling offscreen depth FBO\n");
+-            g_need_fbo = 1;
+-        }
++        /* Always render into the internal FBO: x1 = arcade 496x384,
++         * x2 = 992x768 supersampled, presented downscaled to the panel.
++         * Also guarantees depth/stencil on fbdev Mali. */
++        g_need_fbo = 1;
++        (void)dbits;
+     }
+     {
+         const char *snap = getenv("SEGAMOD2_SNAP");
+@@ -680,13 +710,15 @@ void arm64_gpu_gles_begin_frame(int display_w, int display_h)
+     if (g_last_end_t) g_emu_ms += g_submit_t0 - g_last_end_t;
+     g_win_w = display_w;
+     g_win_h = display_h;
++    g_scale = arm64_controls_config()->scale; /* live from config menu */
+ 
+     int vx, vy, vw, vh;
+     calculate_viewport(display_w, display_h, &vx, &vy, &vw, &vh);
+ 
+     if (g_need_fbo) {
+-        fbo_ensure(vw, vh);
++        fbo_ensure(SYS24_W * g_scale, SYS24_H * g_scale);
+     }
++    (void)vx; (void)vy;
+ 
+     if (g_need_fbo && g_fbo) {
+         arm64_gl.BindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+@@ -740,42 +772,196 @@ void arm64_gpu_gles_note_swap(uint64_t ms)
+     g_swap_ms += ms;
+ }
+ 
++
++/* ---- Config menu / FPS overlay: tiny 3x5 font, solid quads ---- */
++static const char *glyph3x5(char c)
++{
++    switch (c) {
++    case 'A': return "010101111101101";
++    case 'B': return "110101110101110";
++    case 'C': return "011100100100011";
++    case 'D': return "110101101101110";
++    case 'E': return "111100110100111";
++    case 'F': return "111100110100100";
++    case 'G': return "011100101101011";
++    case 'I': return "111010010010111";
++    case 'L': return "100100100100111";
++    case 'M': return "101111111101101";
++    case 'N': return "101111111111101";
++    case 'O': return "010101101101010";
++    case 'P': return "110101110100100";
++    case 'Q': return "010101101010001";
++    case 'R': return "110101110101101";
++    case 'S': return "011100010001110";
++    case 'T': return "111010010010010";
++    case 'U': return "101101101101111";
++    case 'V': return "101101101101010";
++    case 'X': return "101101010101101";
++    case 'Y': return "101101010010010";
++    case '0': return "111101101101111";
++    case '1': return "010110010010111";
++    case '2': return "110001010100111";
++    case '3': return "110001010001110";
++    case '4': return "101101111001001";
++    case '5': return "111100110001110";
++    case '6': return "011100110101010";
++    case '7': return "111001010010010";
++    case '8': return "010101010101010";
++    case '9': return "010101011001110";
++    case ':': return "000010000010000";
++    case '%': return "101001010100101";
++    case '/': return "001001010100100";
++    case '.': return "000000000000010";
++    case '-': return "000000111000000";
++    case '+': return "000010111010000";
++    case '>': return "100010001010100";
++    default:  return "000000000000000";
++    }
++}
++/* quad list in NDC, rebuilt per overlay draw */
++static float g_ov_verts[8192 * 6 * 3];
++static uint8_t g_ov_cols[8192 * 6 * 4];
++static unsigned g_ov_n = 0;
++static void ov_quad(float x0, float y0, float x1, float y1,
++                    uint8_t r, uint8_t g, uint8_t b, uint8_t a)
++{
++    if (g_ov_n + 6 > 8192 * 6) return;
++    float v[6][2] = {{x0,y0},{x0,y1},{x1,y0},{x1,y0},{x0,y1},{x1,y1}};
++    for (int i = 0; i < 6; i++) {
++        g_ov_verts[g_ov_n * 3] = v[i][0];
++        g_ov_verts[g_ov_n * 3 + 1] = v[i][1];
++        g_ov_verts[g_ov_n * 3 + 2] = 0.0f;
++        g_ov_cols[g_ov_n * 4] = r; g_ov_cols[g_ov_n * 4 + 1] = g;
++        g_ov_cols[g_ov_n * 4 + 2] = b; g_ov_cols[g_ov_n * 4 + 3] = a;
++        g_ov_n++;
++    }
++}
++static void ov_text(float x, float y, float px, const char *t,
++                    uint8_t r, uint8_t g, uint8_t b)
++{
++    /* x,y = top-left in NDC; px = pixel size in NDC y units (x scaled 0.75) */
++    float cx = x;
++    for (; *t; t++) {
++        const char *gl = glyph3x5(*t);
++        for (int row = 0; row < 5; row++)
++            for (int col = 0; col < 3; col++)
++                if (gl[row * 3 + col] == '1')
++                    ov_quad(cx + col * px * 0.75f, y - (row + 1) * px,
++                            cx + (col + 1) * px * 0.75f, y - row * px,
++                            r, g, b, 0);
++        cx += 4 * px * 0.75f;
++    }
++}
++static void draw_overlay(void)
++{
++    const arm64_port_config_t *cfg = arm64_controls_config();
++    int menu = arm64_controls_menu_open();
++    if (!menu && !cfg->show_fps) return;
++    g_ov_n = 0;
++    if (cfg->show_fps && !menu) {
++        char buf[32];
++        snprintf(buf, sizeof buf, "FPS %d", (int)(g_last_fps + 0.5));
++        ov_quad(-0.99f, 0.905f, -0.81f, 0.99f, 0, 0, 0, 0);
++        ov_text(-0.975f, 0.982f, 0.015f, buf, 80, 255, 120);
++    }
++    if (menu) {
++        /* Compact like FPS overlay, fully inside panel (v1.3 overflowed). */
++        char lines[5][48];
++        snprintf(lines[0], 48, "RESOLUCION X%d", cfg->scale);
++        snprintf(lines[1], 48, "CRT %s", cfg->crt ? "SI" : "NO");
++        snprintf(lines[2], 48, "FILTRO %s", cfg->filter ? "SUAVE" : "NITIDO");
++        snprintf(lines[3], 48, "FPS %s", cfg->show_fps ? "SI" : "NO");
++        snprintf(lines[4], 48, "TEST ARCADE");
++        int idx = arm64_controls_menu_index() % 5;
++        ov_quad(-0.50f, -0.52f, 0.50f, 0.56f, 8, 12, 32, 0);
++        ov_quad(-0.50f, 0.44f, 0.50f, 0.56f, 180, 30, 30, 0);
++        ov_text(-0.34f, 0.545f, 0.022f, "CONFIGURACION", 255, 255, 255);
++        for (int i = 0; i < 5; i++) {
++            float y = 0.34f - i * 0.14f;
++            if (i == idx) ov_quad(-0.47f, y - 0.115f, 0.47f, y + 0.02f, 40, 90, 200, 0);
++            ov_text(-0.44f, y, 0.022f, i == idx ? ">" : " ", 255, 220, 60);
++            ov_text(-0.37f, y, 0.022f, lines[i], 255, 255, 255);
++        }
++        ov_text(-0.44f, -0.38f, 0.016f, "ARRIBA/ABAJO ELEGIR", 170, 200, 255);
++        ov_text(-0.44f, -0.47f, 0.016f, "A CAMBIAR  B SALIR", 170, 200, 255);
++    }
++    if (!g_ov_n) return;
++    static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
++    arm64_gl.UseProgram(g_solid_prog);
++    arm64_gl.UniformMatrix4fv(g_u_solid_mvp, 1, GL_FALSE, ident);
++    if (g_u_solid_checker >= 0) arm64_gl.Uniform1f(g_u_solid_checker, 1.0f);
++    arm64_gl.Disable(GL_DEPTH_TEST);
++    arm64_gl.Disable(GL_STENCIL_TEST);
++    arm64_gl.Disable(GL_BLEND);
++    arm64_gl.DepthMask(GL_FALSE);
++    /* positions in geo vbo (xy pairs), colors in solid vbo */
++    arm64_gl.BindBuffer(GL_ARRAY_BUFFER, g_geo_vbo);
++    arm64_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_ov_n * 3 * sizeof(float)), g_ov_verts, GL_STREAM_DRAW);
++    arm64_gl.EnableVertexAttribArray(g_a_solid_pos);
++    arm64_gl.VertexAttribPointer(g_a_solid_pos, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void *)0);
++    arm64_gl.BindBuffer(GL_ARRAY_BUFFER, g_solid_vbo);
++    arm64_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_ov_n * 4), g_ov_cols, GL_STREAM_DRAW);
++    arm64_gl.EnableVertexAttribArray(g_a_solid_col);
++    arm64_gl.VertexAttribPointer(g_a_solid_col, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, (void *)0);
++    arm64_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++    arm64_gl.DrawArrays(GL_TRIANGLES, 0, (GLsizei)g_ov_n);
++    arm64_gl.DisableVertexAttribArray(g_a_solid_pos);
++    arm64_gl.DisableVertexAttribArray(g_a_solid_col);
++    arm64_gl.DepthMask(GL_TRUE);
++}
++static void present_fbo(void)
++{
++    int vx, vy, vw, vh;
++    const arm64_port_config_t *cfg = arm64_controls_config();
++    calculate_viewport(g_win_w, g_win_h, &vx, &vy, &vw, &vh);
++    arm64_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
++    arm64_gl.Viewport(vx, vy, vw, vh);
++    arm64_gl.Disable(GL_DEPTH_TEST);
++    arm64_gl.Disable(GL_STENCIL_TEST);
++    arm64_gl.Disable(GL_BLEND);
++    arm64_gl.DepthMask(GL_FALSE);
++    arm64_gl.ActiveTexture(GL_TEXTURE0);
++    arm64_gl.BindTexture(GL_TEXTURE_2D, g_fbo_color_tex);
++    arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, cfg->filter ? GL_LINEAR : GL_NEAREST);
++    arm64_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, cfg->filter ? GL_LINEAR : GL_NEAREST);
++    arm64_gl.UseProgram(g_tile_prog);
++    arm64_gl.Uniform1i(g_u_tile_tex, 0);
++    if (g_u_tile_crt >= 0) arm64_gl.Uniform1f(g_u_tile_crt, cfg->crt ? 1.0f : 0.0f);
++    arm64_gl.BindBuffer(GL_ARRAY_BUFFER, g_fbo_vbo);
++    arm64_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++    arm64_gl.EnableVertexAttribArray(g_a_tile_pos);
++    arm64_gl.EnableVertexAttribArray(g_a_tile_uv);
++    arm64_gl.VertexAttribPointer(g_a_tile_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
++    arm64_gl.VertexAttribPointer(g_a_tile_uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
++    arm64_gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    arm64_gl.DisableVertexAttribArray(g_a_tile_pos);
++    arm64_gl.DisableVertexAttribArray(g_a_tile_uv);
++    draw_overlay();
++    arm64_gl.DepthMask(GL_TRUE);
++}
++void arm64_gpu_gles_redraw_overlay(void)
++{
++    if (!g_ready || !g_fbo) return;
++    present_fbo();
++}
++
+ void arm64_gpu_gles_end_frame(void)
+ {
+     uint64_t now;
+ 
+     if (g_need_fbo && g_fbo) {
+-        int vx, vy, vw, vh;
+-        calculate_viewport(g_win_w, g_win_h, &vx, &vy, &vw, &vh);
+-
+-        arm64_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+-        arm64_gl.Viewport(vx, vy, vw, vh);
+-        arm64_gl.Disable(GL_DEPTH_TEST);
+-        arm64_gl.Disable(GL_STENCIL_TEST);
+-        arm64_gl.Disable(GL_BLEND);
+-        arm64_gl.DepthMask(GL_FALSE);
+-
+-        arm64_gl.ActiveTexture(GL_TEXTURE0);
+-        arm64_gl.BindTexture(GL_TEXTURE_2D, g_fbo_color_tex);
+-        arm64_gl.UseProgram(g_tile_prog);
+-        arm64_gl.Uniform1i(g_u_tile_tex, 0);
+-
+-        arm64_gl.BindBuffer(GL_ARRAY_BUFFER, g_fbo_vbo);
+-        arm64_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+-        arm64_gl.EnableVertexAttribArray(g_a_tile_pos);
+-        arm64_gl.EnableVertexAttribArray(g_a_tile_uv);
+-        arm64_gl.VertexAttribPointer(g_a_tile_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
+-        arm64_gl.VertexAttribPointer(g_a_tile_uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+-        arm64_gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+-        arm64_gl.DisableVertexAttribArray(g_a_tile_pos);
+-        arm64_gl.DisableVertexAttribArray(g_a_tile_uv);
+-        arm64_gl.DepthMask(GL_TRUE);
++        present_fbo();
+     } else {
+         arm64_gl.Disable(GL_SCISSOR_TEST);
+     }
+ 
+     g_frames++;
+     now = mono_ms();
++    if (g_prev_end_t) {
++        int dt = (int)(now - g_prev_end_t);
++        if (dt > g_worst_frame_ms) g_worst_frame_ms = dt;
++    }
++    g_prev_end_t = now;
+     g_render_ms += now - g_submit_t0;
+     g_last_end_t = now;
+ 
+@@ -789,9 +975,12 @@ void arm64_gpu_gles_end_frame(void)
+     if (now - g_window_t0 >= 2000ull) {
+         double inv_f = 1.0 / (double)g_frames;
+         double emu_only = ((double)g_emu_ms - (double)g_swap_ms) * inv_f;
+-        printf("gpu_gles stats: fps=%.1f submit_ms=%.2f swap_ms=%.2f cpu_ms=%.2f draws/s=%llu tiles_up/s=%llu"
++        g_last_fps = (double)g_frames * 1000.0 / (double)(now - g_window_t0);
++        printf("gpu_gles stats: scale=x%d internal=%dx%d panel=%dx%d fps=%.1f worst_frame_ms=%d submit_ms=%.2f swap_ms=%.2f cpu_ms=%.2f draws/s=%llu tiles_up/s=%llu"
+                " sheet_reups=%llu lut_entries=%u lut_built=%llu lut_wipes=%llu\n",
++               g_scale, SYS24_W * g_scale, SYS24_H * g_scale, g_win_w, g_win_h,
+                (double)g_frames * 1000.0 / (double)(now - g_window_t0),
++               g_worst_frame_ms,
+                (double)g_render_ms * inv_f,
+                (double)g_swap_ms * inv_f,
+                emu_only,
+@@ -800,7 +989,7 @@ void arm64_gpu_gles_end_frame(void)
+                (unsigned long long)g_sheet_reups, g_lut_n,
+                (unsigned long long)g_lut_built, (unsigned long long)g_lut_wipes);
+         fflush(stdout);
+-        g_frames = 0; g_render_ms = 0; g_emu_ms = 0; g_swap_ms = 0; g_geo_calls = 0; g_tile_uploads = 0;
++        g_frames = 0; g_render_ms = 0; g_emu_ms = 0; g_swap_ms = 0; g_geo_calls = 0; g_tile_uploads = 0; g_worst_frame_ms = 0; g_sheet_reups = 0; g_lut_built = 0; g_lut_wipes = 0;
+         g_window_t0 = now;
+     }
+ }
+@@ -889,6 +1078,7 @@ void arm64_gpu_gles_draw_tiles(const uint32_t *src_argb, int transparent)
+ 
+     arm64_gl.UseProgram(g_tile_prog);
+     arm64_gl.Uniform1i(g_u_tile_tex, 0);
++    if (g_u_tile_crt >= 0) arm64_gl.Uniform1f(g_u_tile_crt, 0.0f);
+ 
+     if (transparent) {
+         arm64_gl.Enable(GL_BLEND);
+@@ -935,7 +1125,7 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+     upload_sheets();
+ 
+     uint32_t psig = model2_palette_state_sig();
+-    if (psig != g_lut_sig || g_lut_n > 1000u) {
++    if (psig != g_lut_sig || g_lut_n > 6000u) {
+         g_lut_flip ^= 1;
+         g_lut_n = 0;
+         g_lut_clock = 0;
+@@ -946,36 +1136,44 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+         g_lut_wipes++;
+     }
+ 
+-    /* O(N) 4-bucket partition: 0=solid, 1=opaque_tex, 2=cutout, 3=pad&1 overlay.
++    /* O(N) 5-bucket partition: 0=solid, 1=opaque_tex, 2=cutout/checker tex,
++     * 3=checker solid (car shadows), 4=pad&1 overlay. Checker solids MUST
++     * draw after the textured road: in v1.2 they were in bucket 0, drawn
++     * first, and the road pass overwrote them at equal depth (LEQUAL) --
++     * polygon offset alone did not save them on Mali.
+      * MAME draw_scanline_solid<Translucent> (renderer == 1) is a no-op; skip it. */
+-    unsigned bcount[4] = {0, 0, 0, 0};
++    unsigned bcount[5] = {0, 0, 0, 0, 0};
+     for (unsigned t = 0; t < ntris; t++) {
+         const model2_geo_tri_mat_t *m = &mats[t];
+         if (!(m->flags & MODEL2_GEO_TEX_TEXTURED) && (m->flags & MODEL2_GEO_TEX_CUTOUT))
+             continue;
+-        unsigned b = (m->pad & 1u) ? 3u
+-                   : (!(m->flags & MODEL2_GEO_TEX_TEXTURED) ? 0u
++        unsigned b = (m->pad & 1u) ? 4u
++                   : (!(m->flags & MODEL2_GEO_TEX_TEXTURED)
++                      ? ((m->flags & MODEL2_GEO_TEX_CHECKER) ? 3u : 0u)
+                       : ((m->flags & (MODEL2_GEO_TEX_CUTOUT | MODEL2_GEO_TEX_CHECKER)) ? 2u : 1u));
+         bcount[b]++;
+     }
+-    unsigned boff[4];
++    unsigned boff[5];
+     boff[0] = 0;
+     boff[1] = bcount[0];
+     boff[2] = boff[1] + bcount[1];
+     boff[3] = boff[2] + bcount[2];
++    boff[4] = boff[3] + bcount[3];
+ 
+     unsigned solid_end = boff[1];
+     unsigned opaque_tex_end = boff[2];
+-    unsigned world_end = boff[3];
+-    unsigned active_tris = world_end + bcount[3];
++    unsigned cutout_end = boff[3];
++    unsigned world_end = boff[4];
++    unsigned active_tris = world_end + bcount[4];
+ 
+-    unsigned bcur[4] = { boff[0], boff[1], boff[2], boff[3] };
++    unsigned bcur[5] = { boff[0], boff[1], boff[2], boff[3], boff[4] };
+     for (unsigned t = 0; t < ntris; t++) {
+         const model2_geo_tri_mat_t *m = &mats[t];
+         if (!(m->flags & MODEL2_GEO_TEX_TEXTURED) && (m->flags & MODEL2_GEO_TEX_CUTOUT))
+             continue;
+-        unsigned b = (m->pad & 1u) ? 3u
+-                   : (!(m->flags & MODEL2_GEO_TEX_TEXTURED) ? 0u
++        unsigned b = (m->pad & 1u) ? 4u
++                   : (!(m->flags & MODEL2_GEO_TEX_TEXTURED)
++                      ? ((m->flags & MODEL2_GEO_TEX_CHECKER) ? 3u : 0u)
+                       : ((m->flags & (MODEL2_GEO_TEX_CUTOUT | MODEL2_GEO_TEX_CHECKER)) ? 2u : 1u));
+         unsigned dst_t = bcur[b]++;
+         g_order[dst_t] = t;
+@@ -992,7 +1190,7 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+         if (mats[g_order[t]].flags & MODEL2_GEO_TEX_TEXTURED) ovl_tex_tris++;
+         else ovl_solid_tris++;
+     }
+-    if (ovl_solid_tris) has_solids = 1;
++    if (ovl_solid_tris || world_end > cutout_end) has_solids = 1;
+     if (ovl_tex_tris) has_tex = 1;
+ 
+     /* Populate per-vertex solid RGBA and/or textured material attributes */
+@@ -1103,6 +1301,7 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+         } \
+         arm64_gl.UseProgram(g_solid_prog); \
+         arm64_gl.UniformMatrix4fv(g_u_solid_mvp, 1, GL_FALSE, mvp_matrix); \
++        if (g_u_solid_checker >= 0) arm64_gl.Uniform1f(g_u_solid_checker, (float)g_scale); \
+         arm64_gl.BindBuffer(GL_ARRAY_BUFFER, g_geo_vbo); \
+         arm64_gl.EnableVertexAttribArray(g_a_solid_pos); \
+         arm64_gl.VertexAttribPointer(g_a_solid_pos, 3, GL_FLOAT, GL_FALSE, \
+@@ -1127,6 +1326,7 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+             arm64_gl.Uniform1i(g_u_sheet0[pi], 0); \
+             arm64_gl.Uniform1i(g_u_lut[pi], 1); \
+             arm64_gl.Uniform1i(g_u_sheet1[pi], 2); \
++            if ((pi) == 1 && g_u_cutout_checker >= 0) arm64_gl.Uniform1f(g_u_cutout_checker, (float)g_scale); \
+             if (!tex_units_bound) { \
+                 arm64_gl.ActiveTexture(GL_TEXTURE0); \
+                 arm64_gl.BindTexture(GL_TEXTURE_2D, g_sheet_tex[0]); \
+@@ -1156,7 +1356,7 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+         arm64_gl.Disable(GL_STENCIL_TEST);
+         arm64_gl.Enable(GL_DEPTH_TEST);
+         arm64_gl.DepthMask(GL_TRUE);
+-        arm64_gl.DepthFunc(GL_LESS);
++        arm64_gl.DepthFunc(GL_LEQUAL);
+         BIND_SOLID_PROG();
+         arm64_gl.DrawElements(GL_TRIANGLES, (GLsizei)(solid_end * 3u), GL_UNSIGNED_SHORT, (void *)0);
+         g_geo_calls++;
+@@ -1175,17 +1375,17 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+     }
+ 
+     /* --- Pass C: cutouts + checker with hardware Z-buffer (1 draw call) --- */
+-    if (world_end > opaque_tex_end) {
++    if (cutout_end > opaque_tex_end) {
+         arm64_gl.Disable(GL_STENCIL_TEST);
+         if (arm64_gl.PolygonOffset) {
+             arm64_gl.Enable(GL_POLYGON_OFFSET_FILL);
+-            arm64_gl.PolygonOffset(-1.0f, -1.0f);
++            arm64_gl.PolygonOffset(-4.0f, -4.0f);
+         }
+         arm64_gl.Enable(GL_DEPTH_TEST);
+         arm64_gl.DepthMask(GL_FALSE);
+         arm64_gl.DepthFunc(GL_LEQUAL);
+         BIND_TEX_PROG(1);
+-        arm64_gl.DrawElements(GL_TRIANGLES, (GLsizei)((world_end - opaque_tex_end) * 3u),
++        arm64_gl.DrawElements(GL_TRIANGLES, (GLsizei)((cutout_end - opaque_tex_end) * 3u),
+                               GL_UNSIGNED_SHORT, (void *)(uintptr_t)(opaque_tex_end * 3u * sizeof(uint16_t)));
+         if (arm64_gl.PolygonOffset) {
+             arm64_gl.Disable(GL_POLYGON_OFFSET_FILL);
+@@ -1193,6 +1393,24 @@ void arm64_gpu_gles_draw_geo(const float *xyzuv, unsigned nverts,
+         g_geo_calls++;
+     }
+ 
++    /* --- Pass C2: checker solids (car shadows) AFTER textured road,
++     * depth test on, no depth write, pulled toward camera. --- */
++    if (world_end > cutout_end) {
++        arm64_gl.Disable(GL_STENCIL_TEST);
++        if (arm64_gl.PolygonOffset) {
++            arm64_gl.Enable(GL_POLYGON_OFFSET_FILL);
++            arm64_gl.PolygonOffset(-4.0f, -4.0f);
++        }
++        arm64_gl.Enable(GL_DEPTH_TEST);
++        arm64_gl.DepthMask(GL_FALSE);
++        arm64_gl.DepthFunc(GL_LEQUAL);
++        BIND_SOLID_PROG();
++        arm64_gl.DrawElements(GL_TRIANGLES, (GLsizei)((world_end - cutout_end) * 3u),
++                              GL_UNSIGNED_SHORT, (void *)(uintptr_t)(cutout_end * 3u * sizeof(uint16_t)));
++        if (arm64_gl.PolygonOffset) arm64_gl.Disable(GL_POLYGON_OFFSET_FILL);
++        g_geo_calls++;
++    }
++
+     /* --- Pass D: pad&1 HUD overlays after world --- */
+     if (active_tris > world_end) {
+         arm64_gl.Disable(GL_STENCIL_TEST);
+diff --git a/platform/arm64/gpu_gles.h b/platform/arm64/gpu_gles.h
+index 8c8073f..b1ac0f5 100644
+--- a/platform/arm64/gpu_gles.h
++++ b/platform/arm64/gpu_gles.h
+@@ -26,6 +26,8 @@ arm64_aspect_t arm64_gpu_gles_get_aspect(void);
+ void arm64_gpu_gles_begin_frame(int display_w, int display_h);
+ void arm64_gpu_gles_end_frame(void);
+ void arm64_gpu_gles_note_swap(uint64_t ms);
++/* Re-present last FBO frame + config overlay (menu while paused) */
++void arm64_gpu_gles_redraw_overlay(void);
+ 
+ /* Upload and render System 24 2D Tilemap overlay */
+ void arm64_gpu_gles_draw_tiles(const uint32_t *src_argb, int transparent);
+diff --git a/src/host/model2_snd_lift.c b/src/host/model2_snd_lift.c
+index cbffbfb..2e2bb70 100644
+--- a/src/host/model2_snd_lift.c
++++ b/src/host/model2_snd_lift.c
+@@ -17,6 +17,8 @@ void model2_snd_host_audio_close(void);
+ static SDL_AudioDeviceID g_dev;
+ #endif
+ static int g_open;
++static volatile int g_volume_pct = 100;
++void model2_snd_host_set_volume(int pct){ if(pct<0)pct=0; if(pct>100)pct=100; g_volume_pct=pct; }
+ 
+ #ifdef I960_HOST_HAVE_SDL
+ static void snd_audio_cb(void *userdata, Uint8 *stream, int len)
+@@ -28,6 +30,11 @@ static void snd_audio_cb(void *userdata, Uint8 *stream, int len)
+         return;
+     frames = (unsigned)len / (unsigned)(2 * (int)sizeof(i16));
+     model2_snd_render((signed short *)stream, frames);
++    if (g_volume_pct != 100) {
++        signed short *sm = (signed short *)stream;
++        unsigned i, n = frames * 2u;
++        for (i = 0; i < n; i++) sm[i] = (signed short)((int)sm[i] * g_volume_pct / 100);
++    }
+ }
+ 
+ static void snd_audio_atexit(void)
+diff --git a/src/host/sys24_viewer.c b/src/host/sys24_viewer.c
+index 9bdd8b2..3e82c75 100644
+--- a/src/host/sys24_viewer.c
++++ b/src/host/sys24_viewer.c
+@@ -1575,7 +1575,7 @@ int sys24_viewer_flip(const u8 *tile_map, const u8 *char_ram, const u8 *palram)
+                 /* GLES2 composite: tiles -> polygons -> priority tiles.
+                  * gpu_gles owns viewport/aspect + scissor inside the drawable. */
+                 arm64_gpu_gles_set_aspect(
+-                    model2_host_aspect_is_widescreen()
++                    arm64_controls_config()->aspect
+                         ? ASPECT_FULLSCREEN
+                         : ASPECT_4_3_CENTERED);
+                 arm64_gpu_gles_begin_frame(dw, dh);
+@@ -1642,11 +1642,23 @@ int sys24_viewer_flip(const u8 *tile_map, const u8 *char_ram, const u8 *palram)
+ 
+     viewer_update_title();
+ 
+-    /* Space: hold here so vsync_wait / game loop do not advance. */
+-    while (g_paused) {
++    /* Space / config menu (Select+Y): hold here so the game does not
++     * advance. While the config menu is open do NOT swap: the last
++     * presented frame already shows the overlay, swapping would flip
++     * to the stale buffer and flicker on fbdev double buffering. */
++    while (g_paused || arm64_controls_menu_open()) {
+         SDL_Delay(16);
+         if (sys24_viewer_poll_events() != 0)
+             return 1;
++        if (arm64_controls_menu_open()) {
++#if defined(__aarch64__) || defined(SEGAMOD2_GLES)
++            if (g_gles_ready) {
++                arm64_gpu_gles_redraw_overlay();
++                SDL_GL_SwapWindow(g_window);
++            }
++#endif
++            continue;
++        }
+ #ifdef I960_HOST_HAVE_GL
+         SDL_GL_SwapWindow(g_window);
+ #else

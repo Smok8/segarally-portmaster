@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./SegaRally.sh</path>
+    <name>Sega Rally Championship</name>
+    <desc>Arcade 1995 Model 2A recompilado nativo H700/GLES2 v1.5, menu Select+Y x1/x2/x3 CRT filtro fps. BYOF srallyc fusionado Rev B en segarally/roms/. 1 jugador.</desc>
+    <releasedate>19950201T000000</releasedate>
+    <developer>SEGA AM3 / SegaRallyArm</developer>
+    <publisher>SEGA</publisher>
+    <genre>Racing</genre>
+    <players>1</players>
+    <image>./segarally/cover.png</image>
+  </game>
+</gameList>

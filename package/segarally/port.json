@@ -1,0 +1,37 @@
+{
+    "version": 4,
+    "name": "segarally-v1.5.zip",
+    "items": [
+        "SegaRally.sh",
+        "SegaRallyPractice.sh",
+        "segarally"
+    ],
+    "items_opt": null,
+    "attr": {
+        "arch": [
+            "aarch64"
+        ],
+        "desc": "Sega Rally Championship arcade 1995 Model 2A recompilado nativo H700/GLES2 v1.5: menu Select+Y (x1/x2/x3, CRT, filtro, fps, test arcade), B acelera A frena, seleccion coche cruceta izq/der. BYOF srallyc fusionado Rev B. 1 jugador, ingles. ROCKNIX sin verificar.",
+        "genres": [
+            "racing",
+            "arcade"
+        ],
+        "image": {
+            "covers": [
+                "cover.png"
+            ],
+            "screenshot": "screenshot.png",
+            "thumbnail": null,
+            "video": null
+        },
+        "inst": "Autoinstall o parche encima de ports/. ROMs en ports/segarally/roms/. Select moneda, cruceta por pasos elige coche, Start confirma, Select+Y configuracion/test, Select+Start salir.",
+        "porter": [
+            "Smok"
+        ],
+        "reqs": [],
+        "rtr": true,
+        "runtime": null,
+        "title": "Sega Rally Championship",
+        "exp": false
+    }
+}
